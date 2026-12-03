@@ -48,15 +48,14 @@ interface VecCache {
   list: VecEntry[];
 }
 
-const vecCache = new Map<string, VecCache>();
+const vecCache = new WeakMap<DB, VecCache>();
 
 export function vectorIndex(db: DB): VecEntry[] {
   const model = embedModelName();
   const metaRows = db.prepare("select k, v from meta where k in ('vec_version', 'vec_deletes')").all() as { k: string; v: string }[];
   const version = Number(metaRows.find((r) => r.k === 'vec_version')?.v ?? -1);
   const deletes = metaRows.find((r) => r.k === 'vec_deletes')?.v ?? 'x';
-  const key = db.location() ?? 'mem';
-  const hit = vecCache.get(key);
+  const hit = vecCache.get(db);
   const toEntry = (r: { rid: number; id: string; kind: string; scope: string; status: string; embedding: Uint8Array | null; embed_model: string | null }) =>
     r.embedding && r.embed_model === model && r.status !== 'deleted' ? { id: r.id, rid: r.rid, kind: r.kind, scope: r.scope, status: r.status, vec: fromBlob(r.embedding)! } : null;
   if (hit && hit.model === model && hit.deletes === deletes && version >= 0) {
@@ -79,7 +78,7 @@ export function vectorIndex(db: DB): VecEntry[] {
     if (e) byId.set(e.id, e);
   }
   const fresh = { version, deletes, model, byId, list: [...byId.values()] };
-  vecCache.set(key, fresh);
+  vecCache.set(db, fresh);
   return fresh.list;
 }
 
@@ -343,8 +342,12 @@ export function parseTimeHint(text: string, now = new Date()): TimeHint {
   }
   const iso = t.match(/\b(20\d\d-\d\d-\d\d)\b/);
   if (iso) {
-    const d = new Date(iso[1] + 'T00:00:00');
-    return { since: d.toISOString(), until: new Date(d.getTime() + day).toISOString() };
+    const [year, month, date] = iso[1].split('-').map(Number);
+    const d = new Date(year, month - 1, date);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== date) return {};
+    const since = d.toISOString();
+    d.setDate(date + 1);
+    return { since, until: d.toISOString() };
   }
   return {};
 }
