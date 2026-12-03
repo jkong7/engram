@@ -333,10 +333,11 @@ export async function writeMemory(db: DB, input: WriteInput): Promise<WriteResul
   const source: Source = { ...(input.source || {}) };
   if (source.evidence) source.evidence = clip(redactSecrets(String(source.evidence)).text, 400);
 
-  const exact = db
-    .prepare("select * from memories where hash = ? and status in ('active','pending') limit 1")
-    .get(hash) as Row | undefined;
-  if (exact) {
+  const findExactDuplicate = (): WriteResult | null => {
+    const exact = db
+      .prepare("select * from memories where hash = ? and status in ('active','pending') limit 1")
+      .get(hash) as Row | undefined;
+    if (!exact) return null;
     const m = rowToMemory(exact);
     if (TRUST_RANK[trust] > TRUST_RANK[m.trust] || importance > m.importance) {
       db.prepare('update memories set trust = ?, importance = ?, updated_at = ? where id = ?').run(
@@ -347,7 +348,9 @@ export async function writeMemory(db: DB, input: WriteInput): Promise<WriteResul
       );
     }
     return { id: m.id, status: 'duplicate', message: `Already remembered as ${m.id}.`, redactions: red.redactions };
-  }
+  };
+  const duplicate = tx(db, findExactDuplicate);
+  if (duplicate) return duplicate;
 
   let vec: Float32Array | null = null;
   try {
@@ -360,6 +363,8 @@ export async function writeMemory(db: DB, input: WriteInput): Promise<WriteResul
   if (trust === 'external') quarantined = true;
 
   return tx(db, () => {
+    const duplicate = findExactDuplicate();
+    if (duplicate) return duplicate;
     if (input.key) {
       const keyed = db
         .prepare("select * from memories where key = ? and scope = ? and status = 'active' limit 1")
@@ -546,10 +551,15 @@ export interface UpdatePatch {
 }
 
 export async function updateMemory(db: DB, id: string, patch: UpdatePatch, actor = 'agent', reason?: string, cwd?: string | null): Promise<{ ok: boolean; message: string; version?: number }> {
+  const missing = { ok: false, message: `No memory with id ${id}. Use memory_search to find the right id.` };
+  const versionConflict = (expected: number, current: number) => ({
+    ok: false,
+    message: `Version conflict on ${id}: expected ${expected}, current ${current}. Re-read it with memory_get.`,
+  });
   const before = getMemory(db, id);
-  if (!before) return { ok: false, message: `No memory with id ${id}. Use memory_search to find the right id.` };
-  if (patch.expectedVersion && patch.expectedVersion !== before.version) {
-    return { ok: false, message: `Version conflict on ${id}: expected ${patch.expectedVersion}, current ${before.version}. Re-read it with memory_get.` };
+  if (!before) return missing;
+  if (patch.expectedVersion !== undefined && patch.expectedVersion !== before.version) {
+    return versionConflict(patch.expectedVersion, before.version);
   }
   const cfg = loadConfig();
   const body = patch.body !== undefined ? redactSecrets(patch.body.trim()).text : before.body;
@@ -557,10 +567,11 @@ export async function updateMemory(db: DB, id: string, patch: UpdatePatch, actor
   const kind = patch.kind ? normalizeKind(patch.kind, body) : before.kind;
   const cap = kind === 'procedure' ? cfg.bodyMaxChars * 4 : kind === 'episode' ? cfg.bodyMaxChars * 2 : cfg.bodyMaxChars;
   if (body.length > cap) return { ok: false, message: `Too long (${body.length} chars, limit ${cap}).` };
-  const scope = patch.scope ? normalizeScope(patch.scope, cwd) : before.scope;
-  let vec = before.embedding;
-  let model = before.embed_model;
-  if (body !== before.body || title !== before.title || (patch.tags && patch.tags.join() !== before.tags.join())) {
+  const tags = JSON.stringify(patch.tags ?? before.tags);
+  const reembed = body !== before.body || title !== before.title || tags !== JSON.stringify(before.tags);
+  let vec: Float32Array | null = null;
+  let model: string | null = null;
+  if (reembed) {
     try {
       vec = await embedOne(embedText(title, body, patch.tags ?? before.tags));
       model = vec ? embedModelName() : null;
@@ -569,19 +580,27 @@ export async function updateMemory(db: DB, id: string, patch: UpdatePatch, actor
       model = null;
     }
   }
-  const now = nowIso();
-  let status: Status = before.status;
-  let validTo = patch.validTo ?? before.valid_to;
-  if (patch.status === 'outdated') {
-    status = 'superseded';
-    validTo = validTo || now;
-  } else if (patch.status === 'archived') status = 'archived';
-  else if (patch.status === 'active') {
-    status = 'active';
-    validTo = patch.validTo ?? null;
-  }
-  const flags = scanInjection(title + '\n' + body).length && actor !== 'user' ? union(before.flags, ['injection:edit']) : before.flags;
-  tx(db, () => {
+  return tx(db, () => {
+    const current = getMemory(db, id);
+    if (!current) return missing;
+    if (current.version !== before.version) return versionConflict(before.version, current.version);
+    if (current.status !== before.status || current.valid_to !== before.valid_to) {
+      return { ok: false, message: `Status changed on ${id}. Re-read it with memory_get.` };
+    }
+    const scope = patch.scope ? normalizeScope(patch.scope, cwd) : current.scope;
+    const now = nowIso();
+    let status: Status = current.status;
+    let validTo = patch.validTo ?? current.valid_to;
+    if (patch.status === 'outdated') {
+      status = 'superseded';
+      validTo = validTo || now;
+    } else if (patch.status === 'archived') status = 'archived';
+    else if (patch.status === 'active') {
+      status = 'active';
+      validTo = patch.validTo ?? null;
+    }
+    const flags = scanInjection(title + '\n' + body).length && actor !== 'user' ? union(current.flags, ['injection:edit']) : current.flags;
+    const embedding = reembed ? vec : current.embedding;
     db.prepare(
       `update memories set title = ?, body = ?, kind = ?, scope = ?, tags = ?, importance = ?, pinned = ?, sensitive = ?, status = ?, valid_to = ?, hash = ?, embedding = ?, embed_model = ?, flags = ?, updated_at = ?, version = version + 1 where id = ?`,
     ).run(
@@ -589,23 +608,23 @@ export async function updateMemory(db: DB, id: string, patch: UpdatePatch, actor
       body,
       kind,
       scope,
-      JSON.stringify(patch.tags ?? before.tags),
-      Math.max(1, Math.min(10, Math.round(patch.importance ?? before.importance))),
-      (patch.pinned ?? before.pinned) ? 1 : 0,
-      (patch.sensitive ?? before.sensitive) ? 1 : 0,
+      tags,
+      Math.max(1, Math.min(10, Math.round(patch.importance ?? current.importance))),
+      (patch.pinned ?? current.pinned) ? 1 : 0,
+      (patch.sensitive ?? current.sensitive) ? 1 : 0,
       status,
       validTo,
       memoryHash(kind, scope, body),
-      vec ? toBlob(vec) : null,
-      model,
+      embedding ? toBlob(embedding) : null,
+      reembed ? model : current.embed_model,
       JSON.stringify(flags),
       now,
       id,
     );
-    logOp(db, 'update', id, before, getMemory(db, id), actor, reason);
+    const after = getMemory(db, id)!;
+    logOp(db, 'update', id, current, after, actor, reason);
+    return { ok: true, message: `Updated ${id} (version ${after.version}).`, version: after.version };
   });
-  const after = getMemory(db, id)!;
-  return { ok: true, message: `Updated ${id} (version ${after.version}).`, version: after.version };
 }
 
 export function forgetMemories(db: DB, ids: string[], reason: string, actor = 'agent'): { forgotten: string[]; missing: string[] } {
