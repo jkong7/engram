@@ -10,6 +10,7 @@ export interface Job {
   attempts: number;
   run_after: string;
   last_error: string | null;
+  lease_token?: string;
 }
 
 export function enqueue(db: DB, kind: string, key: string, payload: Record<string, unknown> = {}, delayMs = 0): void {
@@ -34,15 +35,17 @@ export function claim(db: DB, kinds?: string[], leaseMs = 10 * 60000): Job | nul
   const kindSql = kinds?.length ? `and kind in (${kinds.map(() => '?').join(',')})` : '';
   const row = db
     .prepare(
-      `update jobs set status = 'running', lease_until = ?, attempts = attempts + 1, updated_at = ?
+      `update jobs set status = 'running', lease_until = ?, lease_token = lower(hex(randomblob(16))),
+         attempts = case when dirty = 1 then 1 else attempts + 1 end, dirty = 0, updated_at = ?
        where id = (
          select id from jobs
-         where ((status = 'queued' and run_after <= ?) or (status = 'running' and lease_until < ?)) ${kindSql}
+         where ((status = 'queued' and run_after <= ?)
+           or (status = 'running' and lease_until < ? and (dirty = 0 or run_after <= ?))) ${kindSql}
          order by run_after limit 1
        )
        returning *`,
     )
-    .get(lease, now, now, now, ...(kinds || [])) as Record<string, unknown> | undefined;
+    .get(lease, now, now, now, now, ...(kinds || [])) as Record<string, unknown> | undefined;
   if (!row) return null;
   return {
     id: Number(row.id),
@@ -53,6 +56,7 @@ export function claim(db: DB, kinds?: string[], leaseMs = 10 * 60000): Job | nul
     attempts: Number(row.attempts),
     run_after: row.run_after as string,
     last_error: (row.last_error as string) ?? null,
+    lease_token: row.lease_token as string,
   };
 }
 
@@ -60,9 +64,10 @@ export function complete(db: DB, job: Job): void {
   db.prepare(
     `update jobs set
        status = case when dirty = 1 then 'queued' else 'done' end,
-       dirty = 0, lease_until = null, last_error = null, updated_at = ?
-     where id = ?`,
-  ).run(nowIso(), job.id);
+       attempts = case when dirty = 1 then 0 else attempts end,
+       dirty = 0, lease_until = null, lease_token = null, last_error = null, updated_at = ?
+     where id = ? and status = 'running' and lease_token = ?`,
+  ).run(nowIso(), job.id, job.lease_token ?? null);
 }
 
 export function fail(db: DB, job: Job, err: unknown, maxAttempts = 5): void {
@@ -70,16 +75,28 @@ export function fail(db: DB, job: Job, err: unknown, maxAttempts = 5): void {
   const backoff = Math.min(6 * 3600000, 60000 * 2 ** job.attempts);
   const terminal = job.attempts >= maxAttempts;
   db.prepare(
-    `update jobs set status = ?, run_after = ?, lease_until = null, last_error = ?, dirty = 0, updated_at = ? where id = ?`,
-  ).run(terminal ? 'failed' : 'queued', new Date(Date.now() + backoff).toISOString(), msg.slice(0, 2000), nowIso(), job.id);
+    `update jobs set status = case when dirty = 1 then 'queued' else ? end,
+       run_after = case when dirty = 1 then run_after else ? end,
+       attempts = case when dirty = 1 then 0 else attempts end,
+       last_error = case when dirty = 1 then null else ? end,
+       dirty = 0, lease_until = null, lease_token = null, updated_at = ?
+     where id = ? and status = 'running' and lease_token = ?`,
+  ).run(terminal ? 'failed' : 'queued', new Date(Date.now() + backoff).toISOString(), msg.slice(0, 2000), nowIso(), job.id, job.lease_token ?? null);
 }
 
 export function defer(db: DB, job: Job, delayMs: number, note?: string): void {
-  db.prepare(`update jobs set status = 'queued', run_after = ?, lease_until = null, attempts = max(0, attempts - 1), last_error = ?, updated_at = ? where id = ?`).run(
+  db.prepare(
+    `update jobs set status = 'queued', run_after = case when dirty = 1 then run_after else ? end,
+       attempts = case when dirty = 1 then 0 else max(0, attempts - 1) end,
+       last_error = case when dirty = 1 then null else ? end,
+       dirty = 0, lease_until = null, lease_token = null, updated_at = ?
+     where id = ? and status = 'running' and lease_token = ?`,
+  ).run(
     new Date(Date.now() + delayMs).toISOString(),
     note ?? null,
     nowIso(),
     job.id,
+    job.lease_token ?? null,
   );
 }
 
