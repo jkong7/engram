@@ -219,6 +219,9 @@ const MIGRATIONS: string[] = [
   `
   update memories set embedding = null, embed_model = null where tags != '[]';
   `,
+  `
+  alter table jobs add column lease_token text;
+  `,
 ];
 
 const opened = new Map<string, DB>();
